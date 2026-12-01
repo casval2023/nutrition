@@ -389,4 +389,113 @@ elif page == '体重記録':
         df['weight'] = pd.to_numeric(df['weight_kg'], errors='coerce')
         valid = df.dropna(subset=['day', 'weight']).sort_values('day')
         if not valid.empty:
-            st.metric('最新体重', di
+            st.metric('最新体重', display(valid.iloc[-1]['weight'], 'kg'))
+            st.metric('初回比', display(valid.iloc[-1]['weight'] - valid.iloc[0]['weight'], 'kg'))
+            st.line_chart(valid.groupby('day')['weight'].last())
+            fat_series = pd.to_numeric(valid['body_fat_pct'], errors='coerce')
+            if fat_series.notna().any():
+                st.subheader('体脂肪率')
+                st.line_chart(valid.assign(fat=fat_series).dropna(subset=['fat']).groupby('day')['fat'].last())
+        st.dataframe(df[WEIGHT_FIELDS].iloc[::-1], hide_index=True, use_container_width=True)
+        selected = st.selectbox('削除対象', df.iloc[::-1]['id'].tolist(), format_func=lambda rid: f"{df.loc[df['id'] == rid, 'date'].iloc[0]} / {df.loc[df['id'] == rid, 'weight_kg'].iloc[0]} kg")
+        if st.checkbox('体重記録の削除を確認') and st.button('選択した体重記録を削除'):
+            save_csv(WEIGHTS, WEIGHT_FIELDS, df[df['id'] != selected])
+            st.rerun()
+        download_csv('体重CSVをダウンロード', df[WEIGHT_FIELDS], 'weight_records.csv', 'export_weight')
+
+elif page == '統合分析':
+    st.header('食事・血糖値・体重の統合分析')
+    meals = read_csv(MEALS, MEAL_FIELDS)
+    weights = read_csv(WEIGHTS, WEIGHT_FIELDS)
+    glucose = read_csv(GLUCOSE, GLUCOSE_FIELDS)
+    days = st.selectbox('集計期間', [7, 14, 30, 90, 365], index=2)
+    start = pd.Timestamp(now_jst().date()) - pd.Timedelta(days=days - 1)
+    if not meals.empty:
+        meals['day'] = pd.to_datetime(meals['date'], errors='coerce')
+        recent = meals[meals['day'] >= start].copy()
+        for key in ['kcal', 'carbs', 'sugar', 'fiber']:
+            recent[key] = pd.to_numeric(recent[key], errors='coerce')
+        if not recent.empty:
+            daily = recent.groupby('day')[['kcal', 'carbs', 'sugar', 'fiber']].sum(min_count=1)
+            st.subheader('日別摂取栄養量（記録済みの食事のみ）')
+            st.line_chart(daily[['kcal']])
+            st.line_chart(daily[['carbs', 'sugar', 'fiber']])
+            st.caption('食事を記録していない日の摂取量は0とみなしません。')
+    if not weights.empty:
+        weights['day'] = pd.to_datetime(weights['date'], errors='coerce')
+        weights['value'] = pd.to_numeric(weights['weight_kg'], errors='coerce')
+        recent = weights[(weights['day'] >= start)].dropna(subset=['day', 'value'])
+        if not recent.empty:
+            st.subheader('体重推移')
+            st.line_chart(recent.groupby('day')['value'].last())
+    if not glucose.empty:
+        glucose['dt'] = pd.to_datetime(glucose['datetime'], errors='coerce')
+        glucose['value'] = pd.to_numeric(glucose['glucose_mg_dl'], errors='coerce')
+        recent = glucose[(glucose['dt'] >= start)].dropna(subset=['dt', 'value'])
+        if not recent.empty:
+            st.subheader('血糖値推移（実測値）')
+            st.line_chart(recent.sort_values('dt').set_index('dt')['value'])
+    st.caption('異なる測定条件や記録不足に注意してください。グラフ上の関連は因果関係や診断を意味しません。')
+
+elif page == '独自食品管理':
+    st.header('独自食品の登録・編集・削除')
+    st.info('栄養値は可食部100g当たりです。未入力の栄養素は不明として扱います。')
+    custom = read_csv(CUSTOM, FOOD_FIELDS)
+    mode = st.radio('操作', ['新規登録', '編集', '削除'], horizontal=True)
+    selected = None
+    if mode != '新規登録':
+        if custom.empty:
+            st.info('独自食品がありません')
+        else:
+            selected = st.selectbox('対象食品', custom.index.tolist(), format_func=lambda i: f"{custom.at[i, 'food_name']} [{custom.at[i, 'food_code']}]")
+    if mode != '削除' and (mode == '新規登録' or selected is not None):
+        old = custom.loc[selected].to_dict() if selected is not None else {}
+        with st.form('custom_food_form'):
+            name = st.text_input('食品名', value=old.get('food_name', ''))
+            category = st.text_input('分類', value=old.get('category', '独自登録'))
+            values = {}
+            for key, (title, unit, _) in NUTRI.items():
+                values[key] = st.text_input(f'{title}（{unit}/100g）', value=str(old.get(key, '')), key=f'custom_{key}')
+            submitted = st.form_submit_button('食品を保存', type='primary')
+        if submitted:
+            if not name.strip():
+                st.error('食品名を入力してください')
+            elif any(v.strip() and (num(v) is None or num(v) < 0) for v in values.values()):
+                st.error('栄養値は0以上の数値または空欄にしてください')
+            else:
+                record = {'food_code': old.get('food_code', 'U' + uuid.uuid4().hex[:10]), 'food_name': name.strip(), 'category': category, 'source': 'custom', 'sugar_method': '独自入力', **values}
+                if selected is None:
+                    append_csv(CUSTOM, FOOD_FIELDS, record)
+                else:
+                    for key, value in record.items():
+                        custom.at[selected, key] = value
+                    save_csv(CUSTOM, FOOD_FIELDS, custom)
+                st.success('保存しました')
+                st.rerun()
+    if mode == '削除' and selected is not None:
+        if st.checkbox('独自食品の削除を確認') and st.button('食品を削除'):
+            save_csv(CUSTOM, FOOD_FIELDS, custom.drop(index=selected))
+            st.rerun()
+    if not custom.empty:
+        download_csv('独自食品CSVをダウンロード', custom, 'foods_custom.csv', 'export_custom')
+
+elif page == 'CSVバックアップ':
+    st.header('CSVバックアップ・復元')
+    st.warning('Streamlit Community Cloudではアプリ内CSVの永続保存は保証されません。定期的にバックアップしてください。また、ログイン制御がない公開アプリでは個人の健康記録が他の利用者に見える可能性があります。')
+    files = {'メニューテンプレート': (TEMPLATES, TEMPLATE_FIELDS), '独自食品': (CUSTOM, FOOD_FIELDS), '食事履歴': (MEALS, MEAL_FIELDS), '食事材料': (ITEMS, ITEM_FIELDS), '血糖値': (GLUCOSE, GLUCOSE_FIELDS), '体重': (WEIGHTS, WEIGHT_FIELDS)}
+    for label, (path, fields) in files.items():
+        with st.expander(label):
+            df = read_csv(path, fields)
+            download_csv(f'{label}をダウンロード', df, path.name, f'backup_{path.name}')
+            upload = st.file_uploader(f'{label}のCSVを復元（現在の内容を置き換え）', type='csv', key=f'upload_{path.name}')
+            if upload is not None:
+                try:
+                    restored = pd.read_csv(upload, dtype=str, keep_default_na=False, encoding='utf-8-sig')
+                    if not set(fields).issubset(restored.columns):
+                        st.error('必要な列が不足しています：' + ', '.join(sorted(set(fields) - set(restored.columns))))
+                    elif st.checkbox('既存の内容を上書きすることを確認', key=f'confirm_{path.name}') and st.button('復元を実行', key=f'restore_{path.name}'):
+                        save_csv(path, fields, restored)
+                        st.success('復元しました')
+                        st.rerun()
+                except (UnicodeError, pd.errors.ParserError, ValueError) as exc:
+                    st.error(f'CSVを読み込めません：{exc}')
